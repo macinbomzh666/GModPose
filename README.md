@@ -24,8 +24,4 @@ cmake --install build/dependencies --prefix "$PWD/build/prefix"
 CMAKE_PREFIX_PATH="$PWD/build/prefix" GMODPOSE_CACHE_ROOT= python3 tools/build-host.py
 ```
 
-The output is `dist/GModPose.zip`. It contains the FOMOD with both install options, the Windows x64 SKSE plugin, and license notices.
-
-The first build downloads pinned dependencies. `tools/build-host.py` builds the Windows DLL and creates and verifies the install ZIP. Its build log is at `build/standalone-build/host-build.log`.
-
-The PlayerHub profile includes the prebuilt `GModPose.Pandora.dll`. Rebuild the C# project separately only when changing the Pandora patch source. After installing the PlayerHub profile, enable **GModPose Sharing** in Pandora 5 and generate behaviors.
+The output is `dist/GModPose.zip`, with the Windows x64 SKSE plugin, FOMOD, and license notices.

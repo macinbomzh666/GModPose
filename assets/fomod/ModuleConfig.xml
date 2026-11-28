@@ -19,7 +19,7 @@
                             <typeDescriptor><type name="Optional" /></typeDescriptor>
                         </plugin>
                         <plugin name="PlayerHub">
-                            <description>Use this if you use PlayerHub. Includes workarounds designed to work with PlayerHub.&#10;&#10;Requires Pandora 5.</description>
+                            <description>Use this if you use PlayerHub. Includes workarounds designed to work with PlayerHub.</description>
                             <image path="fomod/playerhub.png" />
                             <files>
                                 <folder source="PlayerHub" destination="" />

@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def source_hashes():
     paths = [ROOT / "CMakeLists.txt", Path(__file__).resolve()]
+    paths.extend(ROOT / name for name in ("THIRD_PARTY_NOTICES.md", "docs/install/README-sharing.txt"))
     paths.extend(p for p in (ROOT / "cmake").rglob("*") if p.is_file())
     paths.extend(ROOT / "tools" / name for name in ("build-host.py", "check-cache.py"))
-    paths.extend(p for p in (ROOT / "tools/pandora").glob("*") if p.suffix in {".cs", ".csproj", ".xml"})
     paths.extend(p for p in (ROOT / "src").rglob("*") if p.suffix in {".cpp", ".h"})
     paths.extend(p for p in (ROOT / "assets").rglob("*") if p.is_file())
     return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
@@ -61,36 +61,27 @@ def package():
             raise ValueError(f"No bundled {kind.lower()} presets")
         for preset in presets:
             files[preset.relative_to(data).as_posix()] = preset.read_bytes()
-    sharing_assets = (
-        "meshes/actors/character/animations/GModPoseShare/ShareStill.hkx",
-        "meshes/actors/character/animations/GModPoseShare/FNIS_GModPoseShare_List.txt",
-        "meshes/actors/character/behaviors/FNIS_GModPoseShare_Behavior.hkx",
-        "Pandora_Engine/mod/gmodposeshare/info.xml",
-        "Pandora_Engine/mod/gmodposeshare/patches/0_master.xml",
-        "Pandora_Engine/mod/gmodposeshare/native/GModPose.Pandora/GModPose.Pandora.dll",
-    )
-    regular = {**files, **{asset: (data / asset).read_bytes() for asset in sharing_assets}}
-    standalone = files.copy()
+    files["README-GModPose.txt"] = (ROOT / "docs/install/README-sharing.txt").read_bytes()
+    files = {f"Common/{name}": payload for name, payload in files.items()}
+
     ini_path = "SKSE/Plugins/GModPose.ini"
-    regular[ini_path] = (data / ini_path).read_bytes()
-    standalone[ini_path] = regular[ini_path]
+    playerhub = (data / ini_path).read_bytes()
+    standalone = playerhub
     for setting in (b"Enabled", b"DetachSeatedPose", b"PeriodSeconds"):
-        standalone[ini_path], count = re.subn(
-            rb"(?m)^" + setting + rb"=[0-9]+$", setting + b"=0", standalone[ini_path])
+        standalone, count = re.subn(rb"(?m)^" + setting + rb"=[0-9]+$", setting + b"=0", standalone)
         if count != 1:
             raise ValueError(f"Expected exactly one {setting.decode()} in GModPose.ini")
+    files[f"PlayerHub/{ini_path}"] = playerhub
+    files[f"Standalone/{ini_path}"] = standalone
 
-    fomod = {f"Common/{name}": payload for name, payload in files.items()}
-    for folder, profile in (("Standalone", standalone), ("PlayerHub", regular)):
-        fomod.update({f"{folder}/{name}": payload for name, payload in profile.items() if name not in files})
     installer = data / "fomod"
-    module_config = (installer / "ModuleConfig.xml").read_bytes()
-    if module_config.count(b"@VERSION@") != 1:
+    config = (installer / "ModuleConfig.xml").read_bytes()
+    if config.count(b"@VERSION@") != 1:
         raise ValueError("Expected one version placeholder in the FOMOD module config")
-    fomod["fomod/ModuleConfig.xml"] = module_config.replace(b"@VERSION@", version.encode("ascii"))
+    files["fomod/ModuleConfig.xml"] = config.replace(b"@VERSION@", version.encode("ascii"))
     for name in ("playerhub.png", "standalone.png"):
-        fomod[f"fomod/{name}"] = (installer / name).read_bytes()
-    fomod["fomod/info.xml"] = (
+        files[f"fomod/{name}"] = (installer / name).read_bytes()
+    files["fomod/info.xml"] = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<fomod><Name>GModPose</Name><Author>Macinbomzh</Author>'
         f'<Version>{version}</Version></fomod>\n'
@@ -104,13 +95,13 @@ def package():
         stage = Path(temporary)
         output = stage / dest.name
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for name, payload in sorted(fomod.items()):
+            for name, payload in sorted(files.items()):
                 archive.writestr(name, payload)
         with zipfile.ZipFile(output) as archive:
             names = archive.namelist()
-            if archive.testzip() is not None or len(names) != len(fomod) or set(names) != set(fomod):
+            if archive.testzip() is not None or len(names) != len(files) or set(names) != set(files):
                 raise ValueError(f"Package member/CRC verification failed for {dest.name}")
-            for name, payload in fomod.items():
+            for name, payload in files.items():
                 if archive.read(name) != payload:
                     raise ValueError(f"Package content verification failed for {dest.name}, {name}")
         manifest = {
@@ -118,7 +109,7 @@ def package():
             "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
             "archive_bytes": output.stat().st_size, "dll_sha256": dll_hash,
             "source_sha256": result["source_sha256"],
-            "entries": {name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(fomod.items())},
+            "entries": {name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(files.items())},
             "verification": "CRC, exact contents, host build source identity, DLL identity, Windows x64 header: PASS",
             "installed": False,
         }

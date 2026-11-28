@@ -4,18 +4,13 @@ GModPose is a standalone SKSE plugin for 64-bit Skyrim SE and AE. Use the
 matching SKSE and Address Library for your runtime. XPMSSE is optional.
 The Face Poser gaze sliders use [Mfg Fix NG](https://www.nexusmods.com/skyrimspecialedition/mods/133568).
 
-## Install a profile
+## Installation
 
-Open `GModPose.zip` in your mod manager and choose one FOMOD option.
-
-| Profile | Behavior |
-| --- | --- |
-| Standalone | Local posing, including native seated editing. Use this if you don't use PlayerHub. |
-| PlayerHub | Shares standing, seated, and weapon-drawn poses through PlayerHub. Requires Pandora 5. Use this if you use PlayerHub. |
-
-For the PlayerHub profile, enable **GModPose Sharing** in Pandora 5 and
-generate behaviors. The installer supplies the patch and animation that
-Pandora uses to generate the game's behaviors.
+Open `GModPose.zip` in your mod manager and choose **Standalone** for local
+posing or **PlayerHub** for optional sharing, chair detachment, and refresh.
+Sharing uses PlayerHub 3.2.0 or newer.
+See the [sharing and upgrade instructions](install/README-sharing.txt)
+for seated posing and upgrades from the former Pandora build.
 
 ## Default controls
 

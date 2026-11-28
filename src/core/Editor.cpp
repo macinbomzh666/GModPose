@@ -18,6 +18,7 @@
 #include "EndpointModel.h"
 #include "Breathing.h"
 #include "GrabButton.h"
+#include "PlayerHubAPI.h"
 #include "SeatBlock.h"
 #include "TailEndpoint.h"
 
@@ -293,6 +294,7 @@ namespace GModPose::Runtime
             bool historyReady{};
             std::chrono::steady_clock::time_point nextSharingRefresh{};
             std::optional<Ray> sharingRefreshView;
+            PlayerHubAPI::PoseWindowHold sharingHold{};
             bool seated{}, rebaseForSharing{}, translationReported{}, sharingRefreshOffset{};
         } pose;
 
@@ -404,16 +406,6 @@ namespace GModPose::Runtime
             std::optional<Grip> grip;
             std::optional<GripRotation> rotation;
             TetherCurve beam;
-            struct Sharing
-            {
-                const RE::NiAVObject* root;
-                const RE::TESObjectCELL* cell;
-                std::optional<RE::WEAPON_STATE> weapon;
-                double retry{}, stableFor{};
-                unsigned attempts{};
-                bool started{}, requestedDrawn{};
-            };
-            std::optional<Sharing> sharing;
             RE::ObjectRefHandle seat;
             std::chrono::steady_clock::time_point nextSupportSample{};
             std::array<bool, kLimbs.size()> supportedFeet{};
@@ -1668,7 +1660,7 @@ namespace GModPose::Runtime
                     return false;
                 }
                 next.rebaseForSharing = sharingEnabled && (!seated || waiting) && comIndex && !next.bones[*comIndex].rootWorld &&
-                    REX::W32::GetModuleHandleW(L"PlayerHub.dll");
+                    PlayerHubAPI::Get();
                 if (waiting) {
                     if (!next.rebaseForSharing) return false;
                     // Hold the seat-space parent transforms through the exit.
@@ -1680,8 +1672,6 @@ namespace GModPose::Runtime
                         bone.seatParent = *parentWorld;
                     }
                 }
-                if (next.rebaseForSharing && refreshConfig.period.count() > 0)
-                    next.nextSharingRefresh = std::chrono::steady_clock::now() + refreshConfig.period;
                 const auto addHandle = [&](std::string_view name, HandleAction action, const char* label) {
                     const auto bone = std::ranges::find(next.bones, name, &FrozenBone::name);
                     if (bone == next.bones.end()) return false;
@@ -1760,27 +1750,6 @@ namespace GModPose::Runtime
                 ui && !ui->IsMenuOpen("Loading Menu");
         }
 
-        constexpr char kDrawnSharingStart[] = "GModPoseShareDrawnStart";
-        constexpr char kDrawnSharingStop[] = "GModPoseShareDrawnStop";
-
-        const RE::hkbBehaviorGraphStringData* GraphStrings(const RE::BShkbAnimationGraph& graph)
-        {
-            const auto* data = graph.behaviorGraph ? graph.behaviorGraph->data.get() : nullptr;
-            return data ? data->stringData.get() : nullptr;
-        }
-
-        bool SharingAvailable(RE::PlayerCharacter& player)
-        {
-            if (!sharingEnabled || !REX::W32::GetModuleHandleW(L"PlayerHub.dll")) return false;
-            const RE::BSResourceNiBinaryStream asset{
-                R"(meshes\actors\character\animations\GModPoseShare\ShareStill.hkx)"};
-            return asset.good() && WithGraph(player, [](const RE::BShkbAnimationGraph& graph) {
-                const auto* strings = GraphStrings(graph);
-                return strings && std::ranges::find(strings->variableNames, "GModPoseShareRevision", Name) !=
-                    strings->variableNames.end();
-            });
-        }
-
         bool RequestSharedSeat(RE::PlayerCharacter& player, RE::ObjectRefHandle furniture)
         {
             if (!sharingEnabled || !detachSeatedPose) return false;
@@ -1789,7 +1758,7 @@ namespace GModPose::Runtime
             const auto* chair = form ? form->As<RE::TESFurniture>() : nullptr;
             auto* process = player.GetActorRuntimeData().currentProcess;
             if (!chair || chair->workBenchData.benchType.get() != RE::TESFurniture::WorkBenchData::BenchType::kNone ||
-                !process || !process->middleHigh || !SharingAvailable(player)) return false;
+                !process || !process->middleHigh || !PlayerHubAPI::Get()) return false;
 
             PendingSeat request{{}, furniture, process->middleHigh->currentFurnitureMarkerID,
                 std::chrono::steady_clock::now() + std::chrono::seconds{8}, generation.load()};
@@ -2550,117 +2519,6 @@ namespace GModPose::Runtime
             DrawGrip(grip, camera, frame, worlds, dt);
         }
 
-        bool DrawnSharingSupported(RE::PlayerCharacter& player)
-        {
-            // The live revision value can differ from the generated default.
-            // Check the actual events on the third-person graph PlayerHub observes.
-            return WithGraph(player, [](const RE::BShkbAnimationGraph& graph) {
-                const auto* strings = GraphStrings(graph);
-                if (!strings) return false;
-                const auto& events = strings->eventNames;
-                return std::ranges::find(events, kDrawnSharingStart, Name) != events.end() &&
-                    std::ranges::find(events, kDrawnSharingStop, Name) != events.end();
-            });
-        }
-
-        bool DrawnSharingActive(RE::PlayerCharacter& player)
-        {
-            return WithGraph(player, [](const RE::BShkbAnimationGraph& graph) {
-                const auto* behavior = graph.behaviorGraph;
-                if (!behavior || !behavior->activeNodes) return false;
-                static const REL::Relocation<std::uintptr_t> stateMachineTable{RE::VTABLE_hkbStateMachine[0]};
-                for (const auto& activeNode : *behavior->activeNodes) {
-                    const auto* node = activeNode.nodeClone ? activeNode.nodeClone : activeNode.nodeTemplate;
-                    if (!node || *reinterpret_cast<const std::uintptr_t*>(node) != stateMachineTable.address()) continue;
-                    const auto& machine = *static_cast<const RE::hkbStateMachine*>(node);
-                    if (Name(machine.name) != "Default_Behavior") continue;
-                    for (const auto* state : machine.states) {
-                        // CommonLib leaves the Havok state name and ID unnamed.
-                        if (!state || static_cast<std::int32_t>(state->unk68) != machine.currentStateID) continue;
-                        const auto* name = reinterpret_cast<const char*>(state->unk60 & ~std::uintptr_t{1});
-                        if (name && std::string_view{name} == "GModPoseShareDrawn") return true;
-                    }
-                }
-                return false;
-            });
-        }
-
-        void StartSharing(RE::PlayerCharacter& player, double dt)
-        {
-            if (!editor.sharing) return;
-            auto& share = *editor.sharing;
-            if (player.Get3D(false) != share.root || player.GetParentCell() != share.cell) return;
-            const auto weapon = player.AsActorState()->GetWeaponState();
-            const bool drawn = weapon == RE::WEAPON_STATE::kDrawn;
-            if (player.IsInMidair() || (!drawn && weapon != RE::WEAPON_STATE::kSheathed)) {
-                share.stableFor = 0;
-                return;
-            }
-            if (share.weapon != weapon) {
-                if (std::exchange(share.requestedDrawn, false))
-                    player.NotifyAnimationGraph(RE::BSFixedString{kDrawnSharingStop});
-                share.started = false;
-                share.weapon = weapon;
-                share.stableFor = 0;
-                share.retry = 0;
-                share.attempts = 0;
-            }
-            if (share.started) return;
-            // ActorState can settle before the graph finishes its weapon transition.
-            constexpr double settleSeconds = .4;
-            share.stableFor += dt;
-            if (share.stableFor < settleSeconds) return;
-            if (drawn && share.requestedDrawn && DrawnSharingActive(player)) {
-                share.started = true;
-                SKSE::log::info("Started GModPose sharing in the native drawn-weapon graph");
-                return;
-            }
-            share.retry -= dt;
-            if (share.retry > 0) return;
-            if (drawn && share.attempts == 0 && !DrawnSharingSupported(player)) {
-                SKSE::log::warn("The third-person animation graph is missing GModPose's drawn-weapon sharing events");
-                Notify("GModPose: the loaded Pandora graph is missing drawn-weapon sharing events");
-                share.retry = std::numeric_limits<double>::infinity();
-                return;
-            }
-            const auto event = drawn ? kDrawnSharingStart : "GModPoseShareStart";
-            const bool accepted = player.NotifyAnimationGraph(RE::BSFixedString{event});
-            if (drawn && share.attempts == 0)
-                SKSE::log::info("Requested GModPose drawn-weapon sharing: event={} accepted={}", event, accepted);
-            share.requestedDrawn |= drawn && accepted;
-            if (!drawn && accepted) {
-                share.started = true;
-                SKSE::log::info("Started GModPose sharing animation after the sheathed weapon state settled");
-                return;
-            }
-            if (++share.attempts >= 12) {
-                SKSE::log::warn("GModPose sharing did not start: event={} accepted={}",
-                    event, accepted || share.requestedDrawn);
-                Notify("GModPose: the animation graph could not start pose sharing");
-                // Keep ownership of a queued request so closing can still stop it.
-                share.retry = std::numeric_limits<double>::infinity();
-            } else share.retry = 0.25;
-        }
-
-        void StopSharing(RE::PlayerCharacter* player)
-        {
-            const auto share = std::exchange(editor.sharing, std::nullopt);
-            if (!share || (!share->started && !share->requestedDrawn) || loading.load() || !player || player->Get3D(false) != share->root ||
-                player->GetParentCell() != share->cell || player->IsDead() || player->IsInCombat() ||
-                player->IsInKillMove() || player->IsInRagdollState() || player->GetOccupiedFurniture() ||
-                player->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal) return;
-            const auto weapon = player->AsActorState()->GetWeaponState();
-            if (!share->requestedDrawn && weapon != RE::WEAPON_STATE::kSheathed) {
-                SKSE::log::info("Skipping the sharing idle reset on editor exit: weapon state={}",
-                    static_cast<unsigned>(weapon));
-                return;
-            }
-            const auto event = share->requestedDrawn ? kDrawnSharingStop : "IdleForceDefaultState";
-            const bool accepted = player->NotifyAnimationGraph(RE::BSFixedString{event});
-            SKSE::log::info("Stopped GModPose sharing animation: event={} accepted={} weapon={}",
-                event, accepted, static_cast<unsigned>(weapon));
-        }
-
         void ReleaseTextInput()
         {
             auto* owner = textInputOwner.exchange(nullptr);
@@ -2706,7 +2564,6 @@ namespace GModPose::Runtime
             if (!Running()) {
                 ReleaseTextInput();
                 FaceActor::End(player);
-                StopSharing(player);
                 editor = {};
                 PosingCamera::End(player);
             }
@@ -2742,7 +2599,6 @@ namespace GModPose::Runtime
                 pendingThirdPerson.reset();
                 if (Running()) {
                     Invalidate();
-                    StopSharing(player);
                     PosingCamera::End(player);
                 }
                 if (command) Notify("GModPose: posing renderer unavailable");
@@ -2752,7 +2608,6 @@ namespace GModPose::Runtime
                 SKSE::log::debug("Closing pose editor: weapon state={}",
                     player ? static_cast<int>(player->AsActorState()->GetWeaponState()) : -1);
                 Invalidate();
-                StopSharing(player);
                 PosingCamera::End(player);
                 return;
             }
@@ -2866,20 +2721,24 @@ namespace GModPose::Runtime
                     Notify("GModPose: player pose capture failed");
                     return;
                 }
-                // Capture the rendered face before the sharing animation can change it.
                 FaceActor::Update(*player, std::nullopt);
                 {
                     const std::scoped_lock lock(poseMutex);
                     if (!Running()) return;
                     pose.historyFace = FaceActor::Snapshot();
                     BeginHistory();
+                    if (sharingEnabled && !furniture) {
+                        if (auto* api = PlayerHubAPI::Get()) {
+                            pose.sharingHold = api->OpenPoseWindow("GModPose");
+                            if (pose.sharingHold && pose.rebaseForSharing && refreshConfig.period.count() > 0)
+                                pose.nextSharingRefresh = std::chrono::steady_clock::now() + refreshConfig.period;
+                        }
+                    }
                 }
                 editor.seat = furniture;
                 PosingCamera::Begin(*player, seated);
                 if (seated) SKSE::log::info("Entered seated posing on furniture handle {:08X}", furniture.native_handle());
                 editor.playerHub = REX::W32::GetModuleHandleW(L"PlayerHub.dll") != nullptr;
-                if (!seated && SharingAvailable(*player))
-                    editor.sharing = Interaction::Sharing{player->Get3D(false), player->GetParentCell()};
             }
             if (!Running()) return;
             const auto bindings = PoseSettings::Get();
@@ -2917,7 +2776,6 @@ namespace GModPose::Runtime
             DragView::Frame frame;
             bool openFace = false;
             std::optional<FacePose::Edit> faceEdit;
-            if (!blocked) StartSharing(*player, dt);
             const bool valid = WithGraph(*player, [&](RE::BShkbAnimationGraph& graph) {
                 std::lock_guard lock(poseMutex);
                 if (!Running() || !SameGraph(graph, pose) || pose.cell != player->GetParentCell()) return false;
@@ -3560,6 +3418,7 @@ namespace GModPose::Runtime
             ApplyPendingEdits(true);
             SaveHistory();
             historyActions.store(0);
+            if (pose.sharingHold) PlayerHubAPI::Get()->ClosePoseWindow(pose.sharingHold);
             pose = {};
         }
         PoseSettings::ResetMenu();
