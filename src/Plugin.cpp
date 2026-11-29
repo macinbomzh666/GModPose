@@ -23,10 +23,15 @@ extern "C" __declspec(dllexport) std::uint32_t GModPose_GetEditorStateV1() noexc
 
 SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
 {
-    // The editor relies on native call boundaries checked against these runtimes.
-    if (skse->IsEditor() || (skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_5_97 &&
-                            skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_6_1170 &&
-                            skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_7_104)) return false;
+    const auto runtime = skse->RuntimeVersion();
+    // SKSE stores the GOG storefront flag in the low nibble of its runtime version.
+    // CommonLib exposes that nibble as the build component.
+    constexpr REL::Version gogSKSERuntime{1, 6, 1179, 1};
+    if (skse->IsEditor() || (runtime != SKSE::RUNTIME_SSE_1_5_97 &&
+                            runtime != SKSE::RUNTIME_SSE_1_6_1170 &&
+                            runtime != SKSE::RUNTIME_SSE_1_6_1179 &&
+                            runtime != gogSKSERuntime &&
+                            runtime != SKSE::RUNTIME_SSE_1_7_104)) return false;
     SKSE::Init(skse, {.log = false, .trampoline = true, .trampolineSize = 160});
     const auto directory = SKSE::log::log_directory();
     if (!directory) return false;
@@ -40,7 +45,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
     } catch (const std::exception&) {
         return false;
     }
-    SKSE::log::info("GModPose IK editor " GMODPOSE_VERSION_TEXT "; Skyrim={}", skse->RuntimeVersion().string());
+    SKSE::log::info("GModPose IK editor " GMODPOSE_VERSION_TEXT "; Skyrim={}", runtime.string());
     if (!GModPose::Runtime::InstallEarlyUpdate()) return false;
     const auto* messaging = SKSE::GetMessagingInterface();
     return messaging && messaging->RegisterListener([](SKSE::MessagingInterface::Message* message) {

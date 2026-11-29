@@ -3444,9 +3444,12 @@ namespace GModPose::Runtime
         if (!updateInstalled || !devices) return false;
         const REL::Relocation<std::uintptr_t> copy{RELOCATION_ID(62416, 63358), REL::VariantOffset(0x267, 0x319, 0)};
         const REL::Relocation<std::uintptr_t> deferred{RELOCATION_ID(62417, 63359), REL::VariantOffset(0x66, 0x77, 0)};
-        for (const auto site : {copy.address(), deferred.address()})
-            if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8) return false;
-            if (!DragView::Install() || !PosingCamera::Install() || !CopyHook<0>::original.InstallCall(copy.address(), CopyHook<0>::Thunk) ||
+        if (!IsRelativeCall(copy.address()) || !IsRelativeCall(deferred.address())) {
+            SKSE::log::error("Expected skeleton-copy calls at Skyrim offsets {:#x} and {:#x}",
+                copy.offset(), deferred.offset());
+            return false;
+        }
+        if (!DragView::Install() || !PosingCamera::Install() || !CopyHook<0>::original.InstallCall(copy.address(), CopyHook<0>::Thunk) ||
             !CopyHook<1>::original.InstallCall(deferred.address(), CopyHook<1>::Thunk)) return false;
         PoseSettings::Load();
         const auto plugins = std::filesystem::path(REL::Module::get().filePath().data()).parent_path() / L"Data/SKSE/Plugins";
@@ -3484,10 +3487,12 @@ namespace GModPose::Runtime
         if (updateInstalled) return true;
         const REL::Relocation<std::uintptr_t> site{RELOCATION_ID(35565, 36564), REL::VariantOffset(0x53, 0x6E, 0x68)};
         updateInstalled = MainHook::original.InstallCall(site.address(), MainHook::Thunk);
-        if (updateInstalled) {
-            LoadSharingConfig();
-            if (sharingEnabled && detachSeatedPose) SeatBlock::Install();
+        if (!updateInstalled) {
+            SKSE::log::error("Expected main update call at Skyrim offset {:#x}", site.offset());
+            return false;
         }
-        return updateInstalled;
+        LoadSharingConfig();
+        if (sharingEnabled && detachSeatedPose) SeatBlock::Install();
+        return true;
     }
 }

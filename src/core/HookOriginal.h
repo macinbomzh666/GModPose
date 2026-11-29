@@ -7,6 +7,14 @@
 
 namespace GModPose
 {
+    inline bool IsRelativeCall(std::uintptr_t site)
+    {
+        const auto text = REL::Module::get().segment(REL::Segment::textx);
+        return text.size() >= 5 && site >= text.address() &&
+            site - text.address() <= text.size() - 5 &&
+            *reinterpret_cast<const std::uint8_t*>(site) == 0xE8;
+    }
+
     template <class Function>
     class HookOriginal
     {
@@ -26,7 +34,7 @@ namespace GModPose
         bool InstallCall(std::uintptr_t site, Function* hook)
         {
             if (target.load()) return true;
-            if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8) return false;
+            if (!IsRelativeCall(site)) return false;
             std::int32_t offset;
             std::memcpy(&offset, reinterpret_cast<const void*>(site + 1), sizeof(offset));
             target.store(reinterpret_cast<Function*>(site + 5 + offset));
