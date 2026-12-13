@@ -6,6 +6,7 @@
 #include "../src/core/PoseSerialization.h"
 #include "../src/core/PoseHistory.h"
 #include "../src/core/DragView.h"
+#include "../src/core/RisaMenu.h"
 #include "../src/core/TailPose.h"
 #include "../src/core/TailEndpoint.h"
 
@@ -1615,6 +1616,56 @@ namespace
         Check(!GripPose(contact, localPoint, {0,0,0,0}), "grip rejects invalid rotation");
     }
 
+    void LauncherInput()
+    {
+        namespace API = RisaMenuIntegrationAPI;
+        using Launcher = PlayerMods::RisaMenu;
+        using Request = Launcher::Request;
+        static API::InterfaceV5 host;
+        static API::MenuRegistrationV1 menu;
+        static bool visible;
+        Launcher launcher{[] { return visible; }};
+        const auto connect = [&] {
+            return launcher.Register([](std::uint32_t version) -> const API::InterfaceV1* {
+                return version == 5 ? reinterpret_cast<const API::InterfaceV1*>(&host) : nullptr;
+            }, "Macinbomzh.GModPose.Menu", "GModPose", "Apostrophe");
+        };
+
+        // Registration can fail after the launcher has taken control of the key.
+        host.RegisterMenu = [](const API::MenuRegistrationV1* item) {
+            item->SetHotkeyEnabled(item->context, false);
+            return API::Registration_CapacityReached;
+        };
+        Check(connect() == API::Registration_CapacityReached && launcher.NativeHotkey(),
+            "failed registration restores editor key");
+        host.RegisterMenu = [](const API::MenuRegistrationV1* item) {
+            menu = *item;
+            menu.SetHotkeyEnabled(menu.context, false);
+            return API::Registration_Success;
+        };
+        Check(connect() == API::Registration_Success && !launcher.NativeHotkey(),
+            "Risa manages the editor key");
+        Check(!menu.OpenMenu(menu.context), "cannot open before editor installation");
+
+        // Opening waits for the launcher to release input. Closing can run immediately.
+        launcher.SetReady(true);
+        Check(menu.OpenMenu(menu.context) && launcher.Take(false) == Request::None,
+            "opening waits for input");
+        Check(launcher.Take(true) == Request::Open && launcher.Take(true) == Request::None,
+            "editor opens once");
+        visible = true;
+        Check(menu.IsMenuOpen(menu.context), "Risa sees the open editor");
+        menu.CloseMenu(menu.context);
+        Check(launcher.Take(false) == Request::Close, "closing during an input block");
+        visible = false;
+        menu.OpenMenu(menu.context);
+        launcher.SetReady(false);
+        launcher.SetReady(true);
+        Check(launcher.Take(true) == Request::None, "loading discards pending opens");
+        menu.SetHotkeyEnabled(menu.context, true);
+        Check(launcher.NativeHotkey(), "excluding the editor restores the shortcut");
+    }
+
     void MouseInput()
     {
         GrabButton button;
@@ -1674,6 +1725,7 @@ int main()
     HierarchyReconstruction(); TwistHierarchyReconstruction();
     ReplicatedPoseTranslation(); CameraLook(); CameraGazeAndMirror(); PoseHistoryActions(); SharedPoseHistory(); TestPresetFiles();
     FingerGestures(); FingerDiagramDrag(); FingerGestureGeometry();
+    LauncherInput();
     WholePoseRotation(); PlantedEndpoints(); IdleBreathing(); DraggingAndPicking(); TetherProjection(); HandleSelection(); CameraRelativeGrab(); MouseInput(); InvalidNumbers();
     std::cout << "PASS: " << assertions << " pose math assertions (UBSan enabled)\n";
 }

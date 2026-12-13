@@ -50,6 +50,9 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
     const auto* messaging = SKSE::GetMessagingInterface();
     return messaging && messaging->RegisterListener([](SKSE::MessagingInterface::Message* message) {
         switch (message->type) {
+        case SKSE::MessagingInterface::kPostLoad:
+            GModPose::Runtime::RegisterWithRisa();
+            break;
         case SKSE::MessagingInterface::kDataLoaded:
             if (!GModPose::Runtime::Install())
                 SKSE::log::error("Editor unavailable: installation checks failed");

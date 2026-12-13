@@ -19,5 +19,8 @@ The selected CommonLib build has VR support disabled. PlayerHub, Screen Archer
 Menu, and Native Animation Framework are independent projects. Their source and
 binaries are outside the GModPose distribution.
 
+The source includes the [V5 integration header for Risa's All In One Menu](https://risas-all-in-one-menu.pages.dev/for-mod-authors/).
+The launcher is optional and distributed separately.
+
 The FOMOD uses the supplied PlayerHub promotional artwork to identify the
 PlayerHub option and a crossed-out derivative to identify Standalone.

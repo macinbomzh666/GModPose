@@ -6,6 +6,10 @@ PlayerHub enables sharing, chair detachment, and refresh. With PlayerHub 3.2.0
 or newer, GModPose opens a pose window during editing outside furniture and
 closes it on exit. This covers standing and weapon-drawn poses.
 
+Both options support Risa's All In One Menu. Choose GModPose to open the
+editor. If Risa manages the shortcut, exclude GModPose in Risa to use the
+editor key again. The saved binding and in-editor controls stay unchanged.
+
 If upgrading from a PlayerHub option that shipped a Pandora patch, replace the old mod so
 its GModPose Sharing patch and animation files are removed. Clear the old
 generated Pandora output and regenerate with your remaining patches enabled.

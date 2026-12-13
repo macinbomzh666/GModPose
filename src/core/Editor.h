@@ -6,6 +6,8 @@ namespace RE { class ControlMap; }
 
 namespace GModPose::Runtime
 {
+    void RegisterWithRisa();
+    std::string LauncherKey();
     bool InstallEarlyUpdate();
     bool Install();
     bool Running();

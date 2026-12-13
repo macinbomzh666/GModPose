@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include "PoseHistory.h"
 
 struct ID3D11Device;
@@ -45,6 +46,7 @@ namespace GModPose::PoseSettings
         }
     };
 
+    std::string EditorHotkeyLabel();
     void Load();
     Bindings Get();
     bool RebindKey(unsigned code);

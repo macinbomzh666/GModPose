@@ -351,8 +351,15 @@ namespace GModPose::PoseSettings
                             ImGui::TableNextRow();
                             ImGui::TableNextColumn();
                             ImGui::AlignTextToFramePadding();
-                            ImGui::TextUnformatted(actions[i].label);
+                            const auto launcherKey = action == Action::ToggleEditor ? Runtime::LauncherKey() : std::string{};
+                            ImGui::TextUnformatted(launcherKey.empty() ? actions[i].label : "Exit posing (Risa)");
                             ImGui::TableNextColumn();
+                            if (!launcherKey.empty()) {
+                                ImGui::TextUnformatted(launcherKey.c_str());
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Change the launcher key in Risa.");
+                                ImGui::PopID();
+                                continue;
+                            }
                             const auto title = (capture == action ? std::string(PointerAction(action) ? "Press input" : "Press a key") :
                                 KeyName(bindings.keys[i])) + "###binding";
                             ImGui::BeginDisabled(bindings.useWheel && action >= Action::WheelUp);
@@ -599,7 +606,11 @@ namespace GModPose::PoseSettings
                     row("Undo / redo", [&] { keys({Action::Undo, Action::Redo}); });
                     row("Settings", [&] { keys({Action::ToggleSettings}); });
                     row("Show / hide posing HUD", [&] { keys({Action::ToggleGuide}); });
-                    row("Exit posing", [&] { keys({Action::ToggleEditor}); });
+                    row("Exit posing", [&] {
+                        const auto label = Runtime::LauncherKey();
+                        if (label.empty()) keys({Action::ToggleEditor});
+                        else KeyCap(0, label);
+                    });
                     ImGui::EndTable();
                 }
                 ImGui::PopFont();
@@ -607,6 +618,19 @@ namespace GModPose::PoseSettings
             ImGui::End();
             ImGui::PopStyleVar(2);
         }
+    }
+
+    std::string EditorHotkeyLabel()
+    {
+        // The control map is initialized later at DataLoaded.
+        const auto plugins = std::filesystem::path(REL::Module::get().filePath().data()).parent_path() /
+            L"Data/SKSE/Plugins";
+        const auto& action = actions[Index(Action::ToggleEditor)];
+        for (const auto* ini : {L"GModPose.ini", L"GModPose-settings.ini"}) {
+            const auto key = ReadSetting(plugins / ini, L"Controls", action.id);
+            if (key && Valid(Action::ToggleEditor, *key)) return KeyName(*key);
+        }
+        return KeyName(action.key);
     }
 
     void Load()

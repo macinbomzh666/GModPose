@@ -19,6 +19,7 @@
 #include "Breathing.h"
 #include "GrabButton.h"
 #include "PlayerHubAPI.h"
+#include "RisaMenu.h"
 #include "SeatBlock.h"
 #include "TailEndpoint.h"
 
@@ -338,6 +339,7 @@ namespace GModPose::Runtime
         std::atomic_bool active{false}, ready{false}, loading{false};
         std::atomic_bool rotationHeld{false}, settingsOpen{false}, fingerOpen{false}, faceOpen{false}, bodyOpen{false};
         std::atomic<RE::BSFlattenedBoneTree*> activeTailTree{};
+        PlayerMods::RisaMenu launcher{Running};
         std::atomic_uint commands{}, threadID{};
         std::atomic<RE::ControlMap*> textInputOwner{nullptr};
         std::atomic_uint64_t generation{};
@@ -2593,7 +2595,19 @@ namespace GModPose::Runtime
                 deliveredKeys = {};
                 keys = {};
             }
-            const auto command = commands.exchange(0);
+            const auto request = launcher.Take(!blocked);
+            const bool toggle = commands.exchange(0) != 0;
+            if (request == PlayerMods::RisaMenu::Request::Close) {
+                CancelPendingSeat();
+                pendingThirdPerson.reset();
+                if (Running()) {
+                    Invalidate();
+                    PosingCamera::End(player);
+                }
+                return;
+            }
+            const bool command = request == PlayerMods::RisaMenu::Request::Open ?
+                !Running() && !pendingSeat && !pendingThirdPerson : toggle;
             if (!DragView::Available()) {
                 CancelPendingSeat();
                 pendingThirdPerson.reset();
@@ -3316,7 +3330,8 @@ namespace GModPose::Runtime
                             if (!button->IsHeld()) pendingInput.panelText.push_back({id, false, button->IsPressed()});
                             continue;
                         }
-                        if (button->IsDown() && bindings.Matches(Action::ToggleEditor, code)) commands.store(1);
+                        if (button->IsDown() && launcher.NativeHotkey() && bindings.Matches(Action::ToggleEditor, code))
+                            commands.store(1);
                     }
                     if (!running) continue;
                     deliveredKeys.Deliver(device, id, button->IsPressed(), button->IsDown());
@@ -3357,6 +3372,14 @@ namespace GModPose::Runtime
         } inputSink;
 
     }
+
+    void RegisterWithRisa()
+    {
+        const auto label = PoseSettings::EditorHotkeyLabel();
+        launcher.Connect("Macinbomzh.GModPose.Menu", "GModPose", label.c_str());
+    }
+
+    std::string LauncherKey() { return launcher.LauncherKey(); }
 
     bool Running() { return active.load(std::memory_order_acquire); }
     bool RotatingHandle() { return Running() && rotationHeld.load(); }
@@ -3430,11 +3453,13 @@ namespace GModPose::Runtime
     void SetLoading(bool value)
     {
         loading.store(true);
+        launcher.SetReady(false);
         Invalidate();
         if (threadID.load() == REX::W32::GetCurrentThreadId())
             PosingCamera::End(RE::PlayerCharacter::GetSingleton());
         PosingCamera::WorldChanged();
         loading.store(value);
+        launcher.SetReady(ready.load() && !value);
     }
 
     bool Install()
@@ -3478,6 +3503,7 @@ namespace GModPose::Runtime
             !TailUpdateHook<0x2E>::original.InstallVirtual(tree, 0x2E, TailUpdateHook<0x2E>::Thunk)) return false;
         devices->PrependEventSink(&inputSink);
         ready.store(true);
+        launcher.SetReady(!loading.load());
         SKSE::log::info("Full skeleton posing editor ready");
         return true;
     }

@@ -12,6 +12,15 @@ Sharing uses PlayerHub 3.2.0 or newer.
 See the [sharing and upgrade instructions](install/README-sharing.txt)
 for seated posing and upgrades from the former Pandora build.
 
+## Optional launcher
+
+Choose **GModPose** in Risa's All In One Menu to open the editor. If Risa
+manages the shortcut, exclude GModPose in Risa to use the editor key again.
+The guide and settings show the Risa launcher key for exiting posing
+while Risa controls the shortcut. Change that key in Risa.
+Your saved binding and the controls inside the editor stay unchanged.
+With Risa absent or incompatible, the editor key works normally.
+
 ## Default controls
 
 | Input | Action |
