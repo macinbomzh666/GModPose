@@ -1,6 +1,7 @@
 #include "../src/core/FingerPose.h"
 #include "../src/core/LimbPose.h"
 #include "../src/core/EndpointModel.h"
+#include "../src/core/BeastRig.h"
 #include "../src/core/Breathing.h"
 #include "../src/core/GrabButton.h"
 #include "../src/core/PoseSerialization.h"
@@ -33,6 +34,96 @@ namespace
     }
     bool Near(double a, double b, double tolerance = 1e-7) { return std::abs(a - b) <= tolerance; }
     bool Near(Vec3 a, Vec3 b, double tolerance = 1e-7) { return Length(a - b) <= tolerance; }
+
+    void BeastRigNames()
+    {
+        constexpr std::array vanillaNames{
+            "NPC L Clavicle [RClv]", "NPC L UpperArm [RUar]", "NPC L Forearm [RLar]", "NPC L Hand [RHnd]",
+            "NPC R Thigh [LThg]", "NPC R Calf [LClf]", "NPC R Foot [Lft ]", "NPC R Toe0 [LToe]",
+        };
+        constexpr std::array controlNames{
+            "NPC L Clavicle [LClv]", "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC L Hand [LHnd]",
+            "NPC R Thigh [RThg]", "NPC R Calf [RClf]", "NPC R Foot [Rft ]", "NPC R Toe0 [RToe]",
+        };
+        for (std::size_t i = 0; i < vanillaNames.size(); ++i) {
+            Check(LimbBoneName(BeastForm::Werewolf, vanillaNames[i]) == controlNames[i] &&
+                LimbBoneName(BeastForm::Werebear, vanillaNames[i]) == controlNames[i],
+                "the werewolf rig keeps the side indicated by the full bone name");
+            Check(LimbBoneName(BeastForm::None, vanillaNames[i]) == vanillaNames[i] &&
+                LimbBoneName(BeastForm::VampireLord, vanillaNames[i]) == vanillaNames[i],
+                "werewolf aliases are scoped to the two forms that use the rig");
+        }
+        Check(LimbBoneName(BeastForm::Werewolf, "NPC L Foot [Lft ]") == "NPC L Foot [Lft ]" &&
+            LimbBoneName(BeastForm::Werewolf, "NPC R Hand [RHnd]") == "NPC R Hand [RHnd]",
+            "werewolf aliases leave the correctly tagged opposite limbs intact");
+        Check(JawBoneName(BeastForm::VampireLord) == "NPC Jaw" && JawBoneName(BeastForm::None).empty() &&
+            JawBoneName(BeastForm::Werewolf) == "NPC Jaw [Jaw]" && JawBoneName(BeastForm::Werebear) == "NPC Jaw [Jaw]",
+            "each beast resolves its own jaw marker");
+
+        constexpr std::string_view finger = "NPC L Finger42 [LF42]", alias = "NPC L Finger42 [RF42]";
+        Check(MatchesFingerBone(BeastForm::Werewolf, alias, finger) && MatchesFingerBone(BeastForm::Werebear, alias, finger) &&
+            MatchesFingerBone(BeastForm::Werewolf, finger, finger), "the werewolf rig maps both spellings of left finger tags");
+        Check(!MatchesFingerBone(BeastForm::None, alias, finger) && !MatchesFingerBone(BeastForm::VampireLord, alias, finger),
+            "left finger aliases stay scoped to the werewolf rig");
+        Check(!MatchesFingerBone(BeastForm::Werebear, "NPC R Finger42 [RF42]", finger) &&
+            !MatchesFingerBone(BeastForm::Werebear, "NPC L Finger42 [RF41]", finger),
+            "a finger match preserves its anatomical side and segment");
+    }
+
+    void BeastGraphHandoff()
+    {
+        BeastRigMarkers human, wolf, vampire;
+        human.Observe("NPC Head [Head]");
+        human.Observe("TailBone01");
+        wolf.Observe("NPC L UpperArm [RUar]");
+        wolf.Observe("NPC Jaw [Jaw]");
+        vampire.Observe("LeftWing1");
+        vampire.Observe("NPC Jaw");
+        Check(human.Matches(BeastForm::None) && !human.Matches(BeastForm::Werewolf) &&
+            !human.Matches(BeastForm::Werebear) && !human.Matches(BeastForm::VampireLord),
+            "a race switch must wait for the beast graph and scene rig");
+        Check(!wolf.Matches(BeastForm::None) && !wolf.Matches(BeastForm::VampireLord) &&
+            wolf.Matches(BeastForm::Werewolf) && wolf.Matches(BeastForm::Werebear),
+            "the outgoing werewolf rig cannot be captured as humanoid or Vampire Lord");
+        Check(!vampire.Matches(BeastForm::None) && vampire.Matches(BeastForm::VampireLord) &&
+            !vampire.Matches(BeastForm::Werewolf) && !vampire.Matches(BeastForm::Werebear),
+            "the outgoing Vampire Lord rig cannot be captured as humanoid or werewolf");
+
+        BeastRigMarkers modified;
+        modified.Observe("NPC Jaw [Jaw]");
+        modified.Observe("NPC L UpperArm [LUar]");
+        Check(modified.Matches(BeastForm::Werebear), "a replacement werewolf rig can use corrected tags");
+        modified.Observe("NPC Jaw");
+        modified.Observe("LeftWing1");
+        Check(!modified.Matches(BeastForm::Werebear), "a replacement werewolf rig rejects a conflicting Vampire Lord branch");
+    }
+
+    void BeastLegIK()
+    {
+        // The ankle sits behind the knee and above the floor on a digitigrade rig.
+        const auto flex = AxisAngle({1, 0, 0}, .5);
+        LimbPose leg{{Transform{{0, 0, 0}, {}}, Transform{{0, 8, -11}, {}}, Transform{{0, -5, -23}, flex}},
+            {}, {{}, {}, flex}, 1};
+        leg.hinge = CaptureLimbHinge(leg.world, {0, 1, 0}, true);
+        Check(leg.hinge.has_value(), "the captured digitigrade pose provides a knee hinge");
+        const auto& [hip, knee, ankle] = leg.world;
+        const Vec3 target{2, -3, -21};
+        const auto dragged = SolveLimb(leg, target, knee.position, {}, {}, {}, false);
+        Check(dragged && Near(dragged->tip, target) &&
+            Near(Length(dragged->joint - hip.position), Length(knee.position - hip.position)) &&
+            Near(Length(dragged->tip - dragged->joint), Length(ankle.position - knee.position)),
+            "digitigrade endpoint drags preserve both segment lengths");
+        Check(Near(*AngularCorrection(flex, dragged->localRotations.back(), 1, 10), {}),
+            "digitigrade endpoint drags preserve the authored ankle flex");
+        auto lifted = leg;
+        for (auto& joint : lifted.world) joint.position = joint.position + Vec3{0, 0, 2};
+        const auto planted = SolveAnchoredLimb(lifted, ankle);
+        Check(planted && Near(planted->tip, ankle.position) &&
+            Near(*AngularCorrection(ankle.rotation, planted->endRotation, 1, 10), {}),
+            "procedural torso posing can preserve the digitigrade ankle anchor");
+        Check(!SolveAnchoredLimb(lifted, Transform{{0, 0, -100}, {}}),
+            "procedural torso posing rejects an unreachable digitigrade ankle anchor");
+    }
 
     void TailInverseKinematics()
     {
@@ -1718,6 +1809,9 @@ namespace
 
 int main()
 {
+    BeastRigNames();
+    BeastGraphHandoff();
+    BeastLegIK();
     TailInverseKinematics();
     TailEndpointArcs();
     RotationAndSpace(); InverseKinematics(); NaturalLimbBends(); PlantedWristBend(); LimbCollisionClearance(); CoordinatedArmDrag(); AbsoluteWristSolve(); LearnedAnkleAndChestStance();

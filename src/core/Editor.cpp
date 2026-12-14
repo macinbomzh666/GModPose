@@ -16,6 +16,7 @@
 #include "HookOriginal.h"
 #include "LimbPose.h"
 #include "EndpointModel.h"
+#include "BeastRig.h"
 #include "Breathing.h"
 #include "GrabButton.h"
 #include "PlayerHubAPI.h"
@@ -105,6 +106,10 @@ namespace GModPose::Runtime
         constexpr std::array<std::string_view, 2> kToes{"NPC L Toe0 [LToe]", "NPC R Toe0 [RToe]"};
         constexpr std::array<std::string_view, tailJointCount> kTail{"TailBone01", "TailBone02", "TailBone03", "TailBone04", "TailBone05"};
         constexpr std::array kTailLabels{"Tail base", "Tail 2", "Tail 3", "Tail 4"};
+        constexpr std::array kWingLabels{
+            std::array{"Left wing base", "Left wing 2", "Left wing 3", "Left wing 4", "Left wing tip"},
+            std::array{"Right wing base", "Right wing 2", "Right wing 3", "Right wing 4", "Right wing tip"},
+        };
         constexpr auto kSceneBoneIndex = std::numeric_limits<std::uint32_t>::max();
         struct ExtraHandle
         {
@@ -263,9 +268,11 @@ namespace GModPose::Runtime
         {
             const RE::BShkbAnimationGraph* graph{};
             const RE::hkaSkeleton* skeleton{};
-            const RE::Actor* actor{};
+            const RE::PlayerCharacter* actor{};
+            const RE::TESRace* race{};
             const RE::TESObjectCELL* cell{};
-            const RE::NiAVObject* root{};
+            RE::NiAVObject* root{};
+            BeastForm beast{};
             std::uint32_t count{};
             std::vector<FrozenBone> bones;
             std::size_t graphBoneCount{};
@@ -312,6 +319,7 @@ namespace GModPose::Runtime
         struct PendingThirdPerson
         {
             const RE::TESObjectCELL* cell;
+            const RE::TESRace* race;
             std::chrono::steady_clock::time_point deadline;
             std::uint64_t generation;
         };
@@ -715,6 +723,7 @@ namespace GModPose::Runtime
             std::uint64_t rig = 14695981039346656037ULL;
             const auto hash = [&](std::uint64_t value) { rig = (rig ^ value) * 1099511628211ULL; };
             hash(pose.count);
+            if (pose.beast != BeastForm::None) hash(static_cast<std::uint64_t>(pose.beast));
             std::optional<std::uint64_t> previousRig;
             for (std::size_t i = 0; i < pose.bones.size(); ++i) {
                 if (i == pose.graphBoneCount) previousRig = rig;
@@ -840,8 +849,25 @@ namespace GModPose::Runtime
 
         bool SameGraph(const RE::BShkbAnimationGraph& graph, const Capture& capture)
         {
-            return &graph == capture.graph && graph.holder == capture.actor && graph.rootNode == capture.root &&
-                Skeleton(graph) == capture.skeleton && graph.boneNodes.size() == capture.count;
+            if (&graph != capture.graph || graph.holder != capture.actor || graph.rootNode != capture.root ||
+                Skeleton(graph) != capture.skeleton || graph.boneNodes.size() != capture.count) return false;
+            // A beast graph can be rebound during a form change. Check its entries
+            // before either applying the capture or reading its scene references.
+            return capture.beast == BeastForm::None || std::ranges::all_of(capture.bones, [&](const FrozenBone& bone) {
+                return bone.index == kSceneBoneIndex || GraphBoneRef(graph.boneNodes[bone.index]) == bone.ref;
+            });
+        }
+
+        bool SamePlayerModel(const Capture& capture)
+        {
+            return capture.actor && capture.actor->GetRace() == capture.race && capture.actor->Get3D(false) == capture.root &&
+                capture.actor->GetParentCell() == capture.cell;
+        }
+
+        bool SameSceneTail(const Capture& capture)
+        {
+            return std::ranges::all_of(std::span(capture.bones).subspan(capture.graphBoneCount),
+                [](const FrozenBone& bone) { return bone.tailSlot.Resolve() == bone.ref; });
         }
 
         template <std::size_t Slot> struct TailUpdateHook
@@ -850,7 +876,7 @@ namespace GModPose::Runtime
             {
                 if (Running() && tree == activeTailTree.load(std::memory_order_acquire)) {
                     const std::scoped_lock lock(poseMutex);
-                    if (Running() && tree == pose.tailTree.get()) {
+                    if (Running() && tree == pose.tailTree.get() && SamePlayerModel(pose) && SameSceneTail(pose)) {
                         // The scene tree can update tail joints outside the body's Havok pose copy.
                         // Hold both forms of the local transform before Skyrim builds skin matrices.
                         for (const auto& bone : std::span(pose.bones).subspan(pose.graphBoneCount)) {
@@ -886,7 +912,7 @@ namespace GModPose::Runtime
         {
             if (!Running()) return;
             std::lock_guard lock(poseMutex);
-            if (!Running() || !SameGraph(graph, pose)) return;
+            if (!Running() || !SameGraph(graph, pose) || !SamePlayerModel(pose) || !SameSceneTail(pose)) return;
             WorldPose frozenWorlds;
             for (const auto& frozen : pose.bones) {
                 if (pose.rebaseForSharing && frozen.aboveCom) continue;
@@ -960,12 +986,18 @@ namespace GModPose::Runtime
             static inline HookOriginal<decltype(Thunk)> original;
         };
 
-        template <class Callback> bool WithGraph(RE::PlayerCharacter& player, Callback&& callback)
+        template <class Callback> bool WithGraph(RE::PlayerCharacter& player, Callback&& callback, bool requireActive = false)
         {
             RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
             const auto* root = player.Get3D(false);
             if (!root || !player.GetAnimationGraphManager(manager) || !manager) return false;
             RE::BSSpinLockGuard lock(manager->GetRuntimeData().updateLock);
+            // During a form switch the manager can still hold the outgoing graph.
+            const auto slot = manager->GetRuntimeData().activeGraph;
+            auto* current = slot < manager->graphs.size() ? manager->graphs[slot].get() : nullptr;
+            if (current && current->rootNode == root && current->holder == &player)
+                return callback(*current);
+            if (requireActive) return false;
             for (const auto& graph : manager->graphs) {
                 if (graph && graph->rootNode == root && graph->holder == &player)
                     return callback(*graph);
@@ -1132,6 +1164,16 @@ namespace GModPose::Runtime
             return name.starts_with("NPC L Finger") || name.starts_with("NPC R Finger");
         }
 
+        BeastForm DetectBeastForm(const RE::TESRace* race)
+        {
+            auto* data = RE::TESDataHandler::GetSingleton();
+            if (!data || !race) return BeastForm::None;
+            if (data->LookupForm<RE::TESRace>(0x00283A, "Dawnguard.esm") == race) return BeastForm::VampireLord;
+            if (data->LookupForm<RE::TESRace>(0x0CDD84, "Skyrim.esm") == race) return BeastForm::Werewolf;
+            if (data->LookupForm<RE::TESRace>(0x01E17B, "Dragonborn.esm") == race) return BeastForm::Werebear;
+            return BeastForm::None;
+        }
+
         void MapFingers(Capture& captured)
         {
             if (!captured.skeleton) return;
@@ -1145,11 +1187,17 @@ namespace GModPose::Runtime
                 for (std::size_t i = 0; i < hand.fingers.size(); ++i) {
                     const auto digit = i / Fingers::jointsPerDigit, joint = i % Fingers::jointsPerDigit;
                     const auto name = std::format("NPC {} Finger{}{} [{}F{}{}]", prefix, digit, joint, prefix, digit, joint);
-                    const auto bone = std::ranges::find(captured.bones, name, &FrozenBone::name);
+                    const auto matches = [&](std::string_view candidate) {
+                        return MatchesFingerBone(captured.beast, candidate, name);
+                    };
+                    const auto bone = std::ranges::find_if(captured.bones, [&](const FrozenBone& candidate) {
+                        return matches(candidate.name) && (captured.beast == BeastForm::None ||
+                            IsAncestor(wrist->ref, candidate.ref.Parent()));
+                    });
                     if (bone == captured.bones.end() || bone->rootWorld ||
                         bone->index >= static_cast<std::uint32_t>(skeleton.referencePose.size()) ||
                         bone->index >= static_cast<std::uint32_t>(skeleton.bones.size()) ||
-                        Name(skeleton.bones[bone->index].name) != name) continue;
+                        !matches(Name(skeleton.bones[bone->index].name))) continue;
                     std::array<float, 4> rotation;
                     _mm_storeu_ps(rotation.data(), skeleton.referencePose[bone->index].rotation.vec.quad);
                     if (const auto rest = Unit(Quaternion{rotation[0], rotation[1], rotation[2], rotation[3]}))
@@ -1467,7 +1515,8 @@ namespace GModPose::Runtime
             };
             const auto reference = [&](std::size_t bone) -> std::optional<Reference> {
                 const auto index = next.bones[bone].index;
-                if (index >= references.size() || Name(skeleton.bones[index].name) != next.bones[bone].name)
+                if (index >= references.size() ||
+                    LimbBoneName(next.beast, Name(skeleton.bones[index].name)) != next.bones[bone].name)
                     return std::nullopt;
                 return resolve(resolve, index, 0);
             };
@@ -1499,6 +1548,7 @@ namespace GModPose::Runtime
                 for (std::size_t joint = 0; joint < segment[0].size(); ++joint)
                     addPair(0, segment[0][joint], segment[1][joint]);
 
+            if (next.beast != BeastForm::None) return;
             const auto head = boneIndex(kHead.back());
             const auto headRef = head ? reference(*head) : std::nullopt;
             if (!headRef) return;
@@ -1569,6 +1619,34 @@ namespace GModPose::Runtime
             return true;
         }
 
+        bool AddBeastHandles(Capture& capture)
+        {
+            const auto addJoint = [&](std::string_view name, const char* label, BoneRef parent) -> BoneRef {
+                if (!parent.node) return {};
+                const auto joint = std::ranges::find(capture.bones, name, &FrozenBone::name);
+                if (joint == capture.bones.end() || joint->ref.Name() != name || !ReadTransform(joint->ref.World()) ||
+                    !IsAncestor(parent, joint->ref.Parent())) return {};
+                capture.handles.push_back({static_cast<std::size_t>(joint - capture.bones.begin()),
+                    HandleAction::RotationOnly, label, 0, false, {}});
+                return joint->ref;
+            };
+            const auto head = std::ranges::find(capture.bones, kHead.back(), &FrozenBone::name);
+            if (head == capture.bones.end() || !IsAncestor({capture.root}, head->ref) ||
+                !addJoint(JawBoneName(capture.beast), "Jaw", head->ref).node)
+                return false;
+            if (capture.beast == BeastForm::VampireLord) {
+                const auto chest = std::ranges::find(capture.bones, kChest.front(), &FrozenBone::name);
+                if (chest != capture.bones.end()) {
+                    for (std::size_t side = 0; side < kVampireWingBones.size(); ++side) {
+                        auto parent = chest->ref;
+                        for (std::size_t i = 0; i < kVampireWingBones[side].size() && parent.node; ++i)
+                            parent = addJoint(kVampireWingBones[side][i], kWingLabels[side][i], parent);
+                    }
+                }
+            }
+            return true;
+        }
+
         bool PublishCapture(Capture next, std::uint64_t stamp)
         {
             std::lock_guard lock(poseMutex);
@@ -1601,6 +1679,9 @@ namespace GModPose::Runtime
         bool CapturePose(RE::PlayerCharacter& player, bool seated, Capture* waiting = nullptr)
         {
             const auto stamp = generation.load();
+            const auto* race = player.GetRace();
+            const auto beast = DetectBeastForm(race);
+            if (!race || (beast != BeastForm::None && seated)) return false;
             const bool captured = WithGraph(player, [&](RE::BShkbAnimationGraph& graph) {
                 const auto count = graph.boneNodes.size();
                 if (count == 0 || count > 4096) {
@@ -1611,6 +1692,8 @@ namespace GModPose::Runtime
                 next.graph = &graph;
                 next.skeleton = Skeleton(graph);
                 next.actor = &player;
+                next.race = race;
+                next.beast = beast;
                 next.cell = player.GetParentCell();
                 next.root = graph.rootNode;
                 next.count = count;
@@ -1618,21 +1701,29 @@ namespace GModPose::Runtime
                 next.historyOrigin = {Vec3{player.GetPosition().x, player.GetPosition().y, player.GetPosition().z},
                     AxisAngle({0, 0, 1}, player.GetAngleZ())};
                 std::optional<std::size_t> comIndex;
+                BeastRigMarkers graphMarkers, sceneMarkers;
                 for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto rawName = next.skeleton && i < static_cast<std::uint32_t>(next.skeleton->bones.size()) ?
+                        Name(next.skeleton->bones[i].name) : std::string_view{};
+                    graphMarkers.Observe(rawName);
                     const auto bone = GraphBoneRef(graph.boneNodes[i]);
                     if (!bone.World() || !ReadTransform(bone.Local())) continue;
+                    sceneMarkers.Observe(bone.Name());
                     const auto [mapped, inserted] = next.byWorld.try_emplace(bone.World(), next.bones.size());
-                    const auto animationName = next.skeleton && i < static_cast<std::uint32_t>(next.skeleton->bones.size()) ?
-                        Name(next.skeleton->bones[i].name) : std::string_view{};
+                    const auto animationName = LimbBoneName(next.beast, rawName);
                     if (!comIndex && animationName == kCenter[0]) comIndex = mapped->second;
                     if (!inserted) continue;
-                    auto name = bone.Name();
-                    const auto landmark = [](std::string_view value) {
+                    auto name = LimbBoneName(next.beast, bone.Name());
+                    const auto landmark = [&](std::string_view value) {
                         return FingerName(value) || IsTwistName(value) || std::ranges::find(kCenter, value) != kCenter.end() ||
                             std::ranges::find(kChest, value) != kChest.end() ||
                             value == kEye || std::ranges::find(kHead, value) != kHead.end() ||
                             std::ranges::find(kExtras, value, &ExtraHandle::bone) != kExtras.end() ||
                             std::ranges::find(kWeaponAttachments, value) != kWeaponAttachments.end() ||
+                            (next.beast != BeastForm::None && value == JawBoneName(next.beast)) ||
+                            (next.beast == BeastForm::VampireLord && std::ranges::any_of(kVampireWingBones, [&](const auto& wing) {
+                                return std::ranges::find(wing, value) != wing.end();
+                            })) ||
                             std::ranges::any_of(kLimbs, [&](const JointNames& limb) {
                                 return std::ranges::find(limb, value) != limb.end();
                             });
@@ -1641,6 +1732,10 @@ namespace GModPose::Runtime
                     next.bones.push_back({i, bone, *bone.Local(), {}, name});
                 }
                 if (next.bones.empty()) return false;
+                if (!graphMarkers.Matches(beast) || !sceneMarkers.Matches(beast)) {
+                    SKSE::log::debug("Player race, animation skeleton and scene rig differ during pose capture");
+                    return false;
+                }
                 next.graphBoneCount = next.bones.size();
                 for (auto& frozen : next.bones) {
                     auto parent = frozen.ref.Parent();
@@ -1661,8 +1756,8 @@ namespace GModPose::Runtime
                     SKSE::log::warn("Could not map a pelvis or COM to anchor the seated pose");
                     return false;
                 }
-                next.rebaseForSharing = sharingEnabled && (!seated || waiting) && comIndex && !next.bones[*comIndex].rootWorld &&
-                    PlayerHubAPI::Get();
+                next.rebaseForSharing = next.beast == BeastForm::None && sharingEnabled && (!seated || waiting) &&
+                    comIndex && !next.bones[*comIndex].rootWorld && PlayerHubAPI::Get();
                 if (waiting) {
                     if (!next.rebaseForSharing) return false;
                     // Hold the seat-space parent transforms through the exit.
@@ -1678,7 +1773,8 @@ namespace GModPose::Runtime
                     const auto bone = std::ranges::find(next.bones, name, &FrozenBone::name);
                     if (bone == next.bones.end()) return false;
                     next.handles.push_back({static_cast<std::size_t>(bone - next.bones.begin()), action, label, 0,
-                        name == kHead.back() || name == kLimbs[0].back() || name == kLimbs[1].back()});
+                        (next.beast == BeastForm::None && name == kHead.back()) ||
+                            name == kLimbs[0].back() || name == kLimbs[1].back()});
                     return true;
                 };
                 // COM and pelvis represent one central handle. Prefer COM on
@@ -1688,7 +1784,7 @@ namespace GModPose::Runtime
                 for (const auto name : kChest) {
                     if (!addHandle(name, HandleAction::Torso, "Chest")) continue;
                     next.handles.back().poser = true;
-                    CaptureBreathing(next, next.handles.back().bone);
+                    if (next.beast == BeastForm::None) CaptureBreathing(next, next.handles.back().bone);
                     break;
                 }
                 addHandle(kHead[0], HandleAction::Rotate, "Neck");
@@ -1728,17 +1824,23 @@ namespace GModPose::Runtime
                     handle.lever = Rotate({-q.x, -q.y, -q.z, q.w}, offset).value_or(Vec3{});
                 }
                 AddTwistHandles(next);
-                AddWeaponHandles(next, player);
+                if (next.beast == BeastForm::None) {
+                    AddWeaponHandles(next, player);
+                } else if (!AddBeastHandles(next)) {
+                    SKSE::log::warn("Beast pose capture requires the form's mapped head and jaw branch");
+                    return false;
+                }
                 AddTailHandles(next, *graph.rootNode);
                 CaptureLimbGeometry(next, player.GetAngleZ());
                 MapFingers(next);
                 CaptureReferenceControls(next);
+                if (!SamePlayerModel(next)) return false;
                 if (waiting) {
                     *waiting = std::move(next);
                     return true;
                 }
                 return PublishCapture(std::move(next), stamp);
-            });
+            }, beast != BeastForm::None);
             if (!captured) SKSE::log::warn("Could not capture a usable player animation graph");
             return captured;
         }
@@ -1996,7 +2098,7 @@ namespace GModPose::Runtime
             const auto& bone = pose.bones[limb.joints.back()];
             const auto foot = worlds.Get(bone.ref);
             const auto scale = RE::bhkWorld::GetWorldScale();
-            if (!world || !foot || !bone.reference || !std::isfinite(scale) || scale <= 0) return true;
+            if (!world || !foot || !std::isfinite(scale) || scale <= 0) return pose.beast == BeastForm::None;
 
             struct SupportHit final : RE::hkpClosestRayHitCollector
             {
@@ -2034,7 +2136,12 @@ namespace GModPose::Runtime
                 return hit.HasHit();
             };
             const auto toe = std::ranges::find(pose.bones, kToes[side % 2], &FrozenBone::name);
-            const double heelDepth = toe != pose.bones.end() && toe->reference ?
+            const bool mappedToe = toe != pose.bones.end() &&
+                (pose.beast == BeastForm::None || IsAncestor(bone.ref, toe->ref.Parent()));
+            const auto toeFrame = mappedToe ? worlds.Read(toe->ref) : std::nullopt;
+            if (UsesWerewolfRig(pose.beast)) return toeFrame && touches(toeFrame->position);
+            if (!bone.reference) return pose.beast == BeastForm::None || (toeFrame && touches(toeFrame->position));
+            const double heelDepth = mappedToe && toe->reference ?
                 std::max(0.0, bone.reference->world.position.z - toe->reference->world.position.z) : 6.0;
             // The ankle pivot is above the sole. Rotate the bind-pose heel
             // offset with the current foot so a raised heel can leave contact.
@@ -2043,7 +2150,6 @@ namespace GModPose::Runtime
                 if (const auto heel = Rotate(ankle.rotation, *bindHeel * foot->scale); heel && touches(ankle.position + *heel))
                     return true;
             }
-            const auto toeFrame = toe != pose.bones.end() ? worlds.Read(toe->ref) : std::nullopt;
             return toeFrame && touches(toeFrame->position);
         }
 
@@ -2086,7 +2192,7 @@ namespace GModPose::Runtime
             } else if (handle.action == HandleAction::Bend || handle.action == HandleAction::Endpoint) {
                 const auto& limb = *pose.limbs[handle.limb];
                 const bool moveEndpoint = !rotate && handle.action == HandleAction::Endpoint;
-                if (moveEndpoint) {
+                if (moveEndpoint && pose.beast == BeastForm::None) {
                     grip.endpoint = CaptureEndpointGrip(handle.limb, worlds);
                     if (!grip.endpoint) SKSE::log::warn("Could not map reference chain for {}", heldBone.name);
                     // Carry the authored hand or foot rotation relative to the forearm or calf.
@@ -2110,7 +2216,8 @@ namespace GModPose::Runtime
             } else if (handle.action != HandleAction::Twist && handle.action != HandleAction::Weapon &&
                 (rotate || !IsTriangle(handle.action))) {
                 const bool torso = handle.action == HandleAction::Torso;
-                grip.learnedStance = torso && std::ranges::find(kChest, heldBone.name) != kChest.end();
+                grip.learnedStance = pose.beast == BeastForm::None && torso &&
+                    std::ranges::find(kChest, heldBone.name) != kChest.end();
                 const bool carriesUpperBody = torso || heldBone.name == kChest.back();
                 for (std::size_t i = 0; i < pose.limbs.size(); ++i) {
                     // Hands and head inherit torso motion through the skeleton.
@@ -2628,8 +2735,27 @@ namespace GModPose::Runtime
             if (!Eligible(player)) {
                 CancelPendingSeat();
                 pendingThirdPerson.reset();
-                if (Running()) Invalidate();
+                if (Running()) {
+                    Invalidate();
+                    PosingCamera::End(player);
+                }
                 return;
+            }
+            const auto* race = (command || Running() || pendingSeat || pendingThirdPerson) ? player->GetRace() : nullptr;
+            bool beastSession = false;
+            if (Running()) {
+                bool changed;
+                {
+                    const std::scoped_lock lock(poseMutex);
+                    changed = !SamePlayerModel(pose);
+                    beastSession = pose.beast != BeastForm::None;
+                }
+                if (changed) {
+                    SKSE::log::debug("Pose capture ended after a player race, model, or cell change");
+                    Invalidate();
+                    PosingCamera::End(player);
+                    return;
+                }
             }
             const auto sitState = player->AsActorState()->GetSitSleepState();
             const auto furniture = (command || Running() || pendingSeat || pendingThirdPerson) ?
@@ -2639,7 +2765,7 @@ namespace GModPose::Runtime
             if (pendingThirdPerson) {
                 const auto& wait = *pendingThirdPerson;
                 if (command || gameBlocked || (!standing && !seated) ||
-                    wait.generation != generation.load() || wait.cell != player->GetParentCell()) {
+                    wait.generation != generation.load() || wait.cell != player->GetParentCell() || wait.race != race) {
                     pendingThirdPerson.reset();
                     return;
                 }
@@ -2654,7 +2780,7 @@ namespace GModPose::Runtime
             if (pendingSeat) {
                 const auto& wait = *pendingSeat;
                 if (command || wait.generation != generation.load() || player->Get3D(false) != wait.capture.root ||
-                    player->GetParentCell() != wait.capture.cell || (furniture && furniture != wait.furniture) ||
+                    player->GetParentCell() != wait.capture.cell || wait.capture.race != race || (furniture && furniture != wait.furniture) ||
                     std::chrono::steady_clock::now() >= wait.deadline) {
                     CancelPendingSeat();
                     Notify("GModPose: seated pose capture cancelled");
@@ -2673,7 +2799,15 @@ namespace GModPose::Runtime
             }
             if (gameBlocked) {
                 if (Running()) {
-                    FaceActor::Update(*player, std::nullopt);
+                    if (beastSession && !WithGraph(*player, [&](const RE::BShkbAnimationGraph& graph) {
+                        const std::scoped_lock lock(poseMutex);
+                        return SameGraph(graph, pose) && SameSceneTail(pose);
+                    }, true)) {
+                        Invalidate();
+                        PosingCamera::End(player);
+                        return;
+                    }
+                    if (!beastSession) FaceActor::Update(*player, std::nullopt);
                     editor.grip.reset();
                     editor.rotation.reset();
                     editor.buttons = {};
@@ -2687,11 +2821,12 @@ namespace GModPose::Runtime
                 auto* camera = RE::PlayerCamera::GetSingleton();
                 if (pendingThirdPerson) {
                     if (!camera || !camera->IsInThirdPerson() ||
-                        !WithGraph(*player, [](const RE::BShkbAnimationGraph& graph) { return !graph.boneNodes.empty(); }))
+                        !WithGraph(*player, [](const RE::BShkbAnimationGraph& graph) { return !graph.boneNodes.empty(); },
+                            DetectBeastForm(race) != BeastForm::None))
                         return;
                     pendingThirdPerson.reset();
                 } else if (command && camera && camera->IsInFirstPerson()) {
-                    const PendingThirdPerson wait{player->GetParentCell(),
+                    const PendingThirdPerson wait{player->GetParentCell(), race,
                         std::chrono::steady_clock::now() + std::chrono::seconds{2}, generation.load()};
                     // Let Skyrim update the third-person camera and graph before capturing either.
                     if (camera->ForceThirdPerson()) pendingThirdPerson = wait;
@@ -2735,13 +2870,14 @@ namespace GModPose::Runtime
                     Notify("GModPose: player pose capture failed");
                     return;
                 }
-                FaceActor::Update(*player, std::nullopt);
+                beastSession = DetectBeastForm(race) != BeastForm::None;
+                if (!beastSession) FaceActor::Update(*player, std::nullopt);
                 {
                     const std::scoped_lock lock(poseMutex);
                     if (!Running()) return;
-                    pose.historyFace = FaceActor::Snapshot();
+                    if (!beastSession) pose.historyFace = FaceActor::Snapshot();
                     BeginHistory();
-                    if (sharingEnabled && !furniture) {
+                    if (!beastSession && sharingEnabled && !furniture) {
                         if (auto* api = PlayerHubAPI::Get()) {
                             pose.sharingHold = api->OpenPoseWindow("GModPose");
                             if (pose.sharingHold && pose.rebaseForSharing && refreshConfig.period.count() > 0)
@@ -2792,7 +2928,7 @@ namespace GModPose::Runtime
             std::optional<FacePose::Edit> faceEdit;
             const bool valid = WithGraph(*player, [&](RE::BShkbAnimationGraph& graph) {
                 std::lock_guard lock(poseMutex);
-                if (!Running() || !SameGraph(graph, pose) || pose.cell != player->GetParentCell()) return false;
+                if (!Running() || !SameGraph(graph, pose) || !SamePlayerModel(pose) || !SameSceneTail(pose)) return false;
                 if (pose.nextSharingRefresh != std::chrono::steady_clock::time_point{}) {
                     const auto now = std::chrono::steady_clock::now();
                     if (now >= pose.nextSharingRefresh) {
@@ -2896,7 +3032,7 @@ namespace GModPose::Runtime
                     PoseSettings::ResetMenu();
                     bodyOpen.store(true);
                 }
-                if (firedMiddle && frame.hover)
+                if (!beastSession && firedMiddle && frame.hover)
                     openFace = pose.bones[pose.handles[*frame.hover].bone].name == kHead.back();
                 const bool openedFingers = firedMiddle && !openedBody && !openFace && frame.hover &&
                     OpenFingerPanel(*frame.hover, editor.mirror);
@@ -3069,12 +3205,13 @@ namespace GModPose::Runtime
                     }
                 }
                 return true;
-            });
+            }, beastSession);
             if (!valid) {
                 Invalidate();
+                PosingCamera::End(player);
                 return;
             }
-            const bool faceValid = FaceActor::Update(*player, faceEdit);
+            const bool faceValid = !beastSession && FaceActor::Update(*player, faceEdit);
             if (editingFace && (closePanel || !faceValid)) {
                 faceOpen.store(false);
                 FacePanel::End();
@@ -3432,6 +3569,7 @@ namespace GModPose::Runtime
             std::lock_guard lock(poseMutex);
             SeatBlock::End();
             active.store(false, std::memory_order_release);
+            activeTailTree.store(nullptr, std::memory_order_release);
             rotationHeld.store(false);
             settingsOpen.store(false);
             fingerOpen.store(false);

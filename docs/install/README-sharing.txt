@@ -4,7 +4,8 @@ Install GModPose.zip with a mod manager and choose a FOMOD option.
 Standalone keeps native seated posing and disables pose sharing and refresh.
 PlayerHub enables sharing, chair detachment, and refresh. With PlayerHub 3.2.0
 or newer, GModPose opens a pose window during editing outside furniture and
-closes it on exit. This covers standing and weapon-drawn poses.
+closes it on exit. This covers humanoid standing and weapon-drawn poses.
+Werewolf, werebear, and Vampire Lord posing stays local with PlayerHub 3.2.0.
 
 Both options support Risa's All In One Menu. Choose GModPose to open the
 editor. If Risa manages the shortcut, exclude GModPose in Risa to use the
