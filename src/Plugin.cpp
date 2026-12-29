@@ -28,6 +28,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
     // CommonLib exposes that nibble as the build component.
     constexpr REL::Version gogSKSERuntime{1, 6, 1179, 1};
     if (skse->IsEditor() || (runtime != SKSE::RUNTIME_SSE_1_5_97 &&
+                            runtime != SKSE::RUNTIME_SSE_1_6_640 &&
                             runtime != SKSE::RUNTIME_SSE_1_6_1170 &&
                             runtime != SKSE::RUNTIME_SSE_1_6_1179 &&
                             runtime != gogSKSERuntime &&
